@@ -54,7 +54,8 @@
   },
   "dependencies": {
     "@homebridge/plugin-ui-utils": "^2.2.5",
-    "dorita980": "^4.0.0"
+    "dorita980": "^4.0.0",
+    "mqtt": "^5.17.0"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^9.2.0",

@@ -19,7 +19,7 @@ export async function getRoombas(email: string, password: string, log: Logger, c
 
         try {
             const credentials = await getCredentials(email, password)
-            robots = await iRobotLogin(credentials)
+            robots = (await iRobotLogin(credentials)).robots
             log.debug('robots:', JSON.stringify(robots))
         } catch (e: any) {
             log.error('Failed to login to iRobot, see below for details')
@@ -239,6 +239,23 @@ async function getIP(blid: string, maxAttempts: number = 5): Promise<any> {
     throw new Error(`No Roomba Found With Blid: ${blid}`)
 }
 
+/**
+ * What the iRobot login returns beyond the robot list: the AWS IoT custom
+ * authorizer values needed to talk to a robot through iRobot's cloud.
+ */
+export interface CloudSession {
+    iot_token: string
+    iot_clientid: string
+    iot_signature: string
+    iot_authorizer_name: string
+    robots: Record<string, { svcDeplId?: string, [key: string]: any }>
+}
+
+/** Log in to iRobot and return the full session, for cloud (non-local) control. */
+export async function getCloudSession(email: string, password: string): Promise<CloudSession> {
+    return iRobotLogin(await getCredentials(email, password))
+}
+
 async function getCredentials(email: string, password: string): Promise<any> {
     return new Promise((resolve, reject) => {
         const apiKey = '3_rWtvxmUKwgOzu3AUPTMLnM46lj-LxURGflmu5PcE_sGptTbD-wMeshVbLvYpq01K'
@@ -370,7 +387,9 @@ function iRobotLoginResponse(error: Error | null, _response?: IncomingMessage, b
         return
     }
     if (body && body.robots) {
-        resolve?.(body.robots)
+        // Resolve the whole response: besides `robots` it carries the cloud
+        // (AWS IoT) authorisation used by cloud.ts.
+        resolve?.(body)
     } else {
         reject?.(new Error(`Fatal error logging into iRobot account. Please check your credentials or API Key. ${body?.statusCode}`))
     }

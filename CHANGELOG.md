@@ -11,6 +11,7 @@
 - fix(matter): report a docked roomba as docked, and keep republishing state so home stops showing updating (#228)
 - fix: say why a connection to the roomba failed, instead of reporting every cause as a bare timeout (#167)
 - chore: remove personal funding links
+- feat: control robots that have no local mqtt server through the irobot cloud (#249)
 
 ## v3.0.4 (2026-07-28)
 

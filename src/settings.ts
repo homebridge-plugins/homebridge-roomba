@@ -15,6 +15,12 @@ export const PLUGIN_NAME = '@homebridge-plugins/homebridge-roomba'
 export interface RoombaPlatformConfig extends PlatformConfig {
   devices: DeviceConfig[]
   disableDiscovery?: boolean
+  /**
+   * Fall back to iRobot's cloud for robots that refuse local connections
+   * (e.g. Roomba Combo 405/406, whose firmware has no local MQTT server).
+   * Needs `email` and `password`. Defaults to true.
+   */
+  cloudFallback?: boolean
   idleWatchInterval?: number
   debug?: boolean
   /**

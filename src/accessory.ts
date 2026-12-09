@@ -7,6 +7,7 @@ import type { DeviceConfig, RoombaPlatformConfig } from './settings.js'
 
 import dorita980 from 'dorita980'
 
+import { CloudRoomba, probeLocalPort } from './cloud.js'
 import { describeConnectTimeout } from './connectFailure.js'
 
 /**
@@ -33,6 +34,13 @@ const STATUS_TIMEOUT_MILLIS = 60_000
  * Coalesce multiple refreshState requests into one when they're less than this many millis apart.
  */
 const REFRESH_STATE_COALESCE_MILLIS = 10_000
+
+/**
+ * After finding a robot has no local API, how long to use the cloud before
+ * checking the local port again (a firmware update could bring it back, and a
+ * refusal can also just mean another app holds the robot's single local slot).
+ */
+const CLOUD_RETRY_LOCAL_MILLIS = 30 * 60_000
 
 const ROBOT_CIPHERS = ['AES128-SHA256', 'TLS_AES_256_GCM_SHA384']
 
@@ -103,7 +111,13 @@ export default class RoombaAccessory implements AccessoryPlugin {
   private accessoryInfo: Service
   private filterMaintenance: Service
   private switchService: Service
-  private batteryService: Service
+  /**
+   * Absent for robots that cannot report a battery level (the iRobot cloud
+   * never sends one). HomeKit has no way to say "unknown": it shows 0% and
+   * "Battery low", which is wrong for a robot that is sitting full on its dock.
+   */
+  private batteryService?: Service
+  private readonly platformAccessory: PlatformAccessory
   private dockService?: Service
   private runningService?: Service
   private binService?: Service
@@ -150,6 +164,18 @@ export default class RoombaAccessory implements AccessoryPlugin {
    */
   private currentCipherIndex = 0
 
+  /**
+   * The iRobot account login, when the cloud fallback is available. Robots
+   * whose firmware has no local MQTT server (Roomba Combo 405/406, #249) can
+   * only be reached this way.
+   */
+  private readonly cloudCredentials?: { email: string, password: string }
+
+  /** Use the cloud, without probing the local port, until this time. */
+  private cloudUntil = 0
+
+  private loggedCloudFallback = false
+
   public constructor(
     readonly platform: RoombaPlatform,
     accessory: PlatformAccessory,
@@ -178,6 +204,9 @@ export default class RoombaAccessory implements AccessoryPlugin {
     this.deviceInfo = deviceInfo
     this.serialnum = serialNumber
     this.blid = device.blid
+    this.cloudCredentials = config.cloudFallback !== false && config.email && config.password
+      ? { email: config.email, password: config.password }
+      : undefined
     this.robotpwd = device.password
     this.ipaddress = device.ipaddress ?? device.ip
     this.version = device.softwareVer ?? this.platform.version ?? '0.0.0'
@@ -206,7 +235,16 @@ export default class RoombaAccessory implements AccessoryPlugin {
     this.filterMaintenance = accessory.getService(Service.FilterMaintenance) || accessory.addService(Service.FilterMaintenance)
     this.switchService = accessory.getService(this.name) || accessory.addService(Service.Switch, this.name)
     this.switchService.setPrimaryService(true)
-    this.batteryService = accessory.getService(Service.Battery) || accessory.addService(Service.Battery)
+    this.platformAccessory = accessory
+    const existingBattery = accessory.getService(Service.Battery)
+    if (accessory.context?.batteryUnavailable === true) {
+      // Learned on an earlier run that this robot reports no battery level.
+      if (existingBattery) {
+        accessory.removeService(existingBattery)
+      }
+    } else {
+      this.batteryService = existingBattery || accessory.addService(Service.Battery)
+    }
 
     const DOCK_SERVICE_NAME = `${this.name} Dock`
     const RUNNING_SERVICE_NAME = `${this.name} Running`
@@ -262,15 +300,17 @@ export default class RoombaAccessory implements AccessoryPlugin {
       .getCharacteristic(Characteristic.On)
       .on('set', this.setRunningState.bind(this))
       .on('get', this.createCharacteristicGetter('Running status', this.runningStatus))
-    this.batteryService
-      .getCharacteristic(Characteristic.BatteryLevel)
-      .on('get', this.createCharacteristicGetter('Battery level', this.batteryLevelStatus))
-    this.batteryService
-      .getCharacteristic(Characteristic.ChargingState)
-      .on('get', this.createCharacteristicGetter('Charging status', this.chargingStatus))
-    this.batteryService
-      .getCharacteristic(Characteristic.StatusLowBattery)
-      .on('get', this.createCharacteristicGetter('Low Battery status', this.batteryStatus))
+    if (this.batteryService) {
+      this.batteryService
+        .getCharacteristic(Characteristic.BatteryLevel)
+        .on('get', this.createCharacteristicGetter('Battery level', this.batteryLevelStatus))
+      this.batteryService
+        .getCharacteristic(Characteristic.ChargingState)
+        .on('get', this.createCharacteristicGetter('Charging status', this.chargingStatus))
+      this.batteryService
+        .getCharacteristic(Characteristic.StatusLowBattery)
+        .on('get', this.createCharacteristicGetter('Low Battery status', this.batteryStatus))
+    }
     this.filterMaintenance
       .getCharacteristic(Characteristic.FilterChangeIndication)
       .on('get', this.createCharacteristicGetter('Bin status', this.binStatus))
@@ -357,9 +397,12 @@ export default class RoombaAccessory implements AccessoryPlugin {
     const services: Service[] = [
       this.accessoryInfo,
       this.switchService,
-      this.batteryService,
       this.filterMaintenance,
     ]
+
+    if (this.batteryService) {
+      services.push(this.batteryService)
+    }
 
     if (this.dockService) {
       services.push(this.dockService)
@@ -437,10 +480,37 @@ export default class RoombaAccessory implements AccessoryPlugin {
   }
 
   private receivedRobotStateIsComplete(state: RobotState) {
-    return (state.batPct !== undefined && state.bin !== undefined && state.cleanMissionStatus !== undefined)
+    // The cloud never reports a battery level, so it must not be waited for there.
+    const batteryKnown = state.batPct !== undefined || state.batteryUnavailable === true
+    return (batteryKnown && state.bin !== undefined && state.cleanMissionStatus !== undefined)
+  }
+
+  /**
+   * Take the Battery service out of HomeKit, and remember to keep it out, for a
+   * robot that cannot tell us its battery level.
+   */
+  private dropBatteryService() {
+    const service = this.batteryService
+    if (!service) {
+      return
+    }
+
+    this.batteryService = undefined
+    this.platformAccessory.removeService(service)
+    this.platformAccessory.context.batteryUnavailable = true
+    try {
+      this.api.updatePlatformAccessories([this.platformAccessory])
+    } catch (error) {
+      // External accessories are not registered with the bridge, so there is nothing to update.
+      this.log.debug('Could not update the accessory after removing its battery: %s', (error as Error).message)
+    }
+    this.log.info('This robot reports no battery level over the iRobot cloud, so the battery service was removed from HomeKit rather than show a wrong value')
   }
 
   private receiveRobotState(state: RobotState) {
+    if (state.batteryUnavailable === true) {
+      this.dropBatteryService()
+    }
     const parsed = this.parseState(state)
     this.mergeCachedStatus(parsed)
 
@@ -455,7 +525,72 @@ export default class RoombaAccessory implements AccessoryPlugin {
    * If the Promise fails it means there was a failure connecting to the Roomba instance.
    * @returns a RoombaHolder containing a connected Roomba instance
    */
-  private async connectedRoomba(attempts = 0): Promise<RoombaHolder> {
+  private async connectedRoomba(): Promise<RoombaHolder> {
+    if (this.cloudCredentials && await this.shouldUseCloud()) {
+      return this.connectedCloudRoomba(this.cloudCredentials)
+    }
+    return this.connectedLocalRoomba()
+  }
+
+  /**
+   * Decide whether to talk to the robot through iRobot's cloud rather than its
+   * local MQTT server. Only a refused local port counts: that is the robot
+   * itself saying it has no local server. A timeout may just be a sleeping robot.
+   */
+  private async shouldUseCloud(): Promise<boolean> {
+    if (Date.now() < this.cloudUntil) {
+      return true
+    }
+
+    if (await probeLocalPort(this.ipaddress) !== 'refused') {
+      return false
+    }
+
+    this.cloudUntil = Date.now() + CLOUD_RETRY_LOCAL_MILLIS
+    if (!this.loggedCloudFallback) {
+      this.loggedCloudFallback = true
+      this.log.warn(
+        'Roomba at %s refuses local connections (this firmware has no local MQTT server), so using the iRobot cloud instead. '
+        + 'Battery level is not available this way. Set "cloudFallback": false to turn this off.',
+        this.ipaddress,
+      )
+    }
+    return true
+  }
+
+  private async connectedCloudRoomba(credentials: { email: string, password: string }): Promise<RoombaHolder> {
+    return new Promise<RoombaHolder>((resolve, reject) => {
+      const roomba = new CloudRoomba({
+        ...credentials,
+        blid: this.blid,
+        debug: (message, ...parameters) => this.log.debug(message, ...parameters),
+      })
+
+      const timeout = setTimeout(() => {
+        roomba.end()
+        reject(new Error('Timed out connecting to the iRobot cloud'))
+      }, CONNECT_TIMEOUT_MILLIS)
+
+      roomba.on('state', (state) => {
+        this.receiveRobotState(state)
+      })
+
+      /* Stays attached so a late error cannot become an unhandled 'error' event. */
+      roomba.on('error', (error: Error) => {
+        this.log.debug('iRobot cloud error: %s', error.message)
+        clearTimeout(timeout)
+        roomba.end()
+        reject(error)
+      })
+
+      roomba.once('connect', () => {
+        clearTimeout(timeout)
+        resolve({ roomba: roomba as unknown as Roomba, useCount: 0 })
+      })
+    })
+  }
+
+  private async connectedLocalRoomba(attempts = 0): Promise<RoombaHolder> {
     return new Promise<RoombaHolder>((resolve, reject) => {
       let connected = false
       let failed = false
@@ -505,7 +640,7 @@ export default class RoombaAccessory implements AccessoryPlugin {
             /* Perhaps a cipher error, so we retry using the next cipher */
             this.currentCipherIndex = (this.currentCipherIndex + 1) % ROBOT_CIPHERS.length
             this.log.debug('Retrying connection to Roomba with cipher %s', ROBOT_CIPHERS[this.currentCipherIndex])
-            this.connectedRoomba(attempts + 1).then(resolve).catch(reject)
+            this.connectedLocalRoomba(attempts + 1).then(resolve).catch(reject)
           } else {
             reject(error)
           }
@@ -873,9 +1008,11 @@ export default class RoombaAccessory implements AccessoryPlugin {
     const Characteristic = this.api.hap.Characteristic
 
     updateCharacteristic(this.switchService, Characteristic.On, this.runningStatus)
-    updateCharacteristic(this.batteryService, Characteristic.ChargingState, this.chargingStatus)
-    updateCharacteristic(this.batteryService, Characteristic.BatteryLevel, this.batteryLevelStatus)
-    updateCharacteristic(this.batteryService, Characteristic.StatusLowBattery, this.batteryStatus)
+    if (this.batteryService) {
+      updateCharacteristic(this.batteryService, Characteristic.ChargingState, this.chargingStatus)
+      updateCharacteristic(this.batteryService, Characteristic.BatteryLevel, this.batteryLevelStatus)
+      updateCharacteristic(this.batteryService, Characteristic.StatusLowBattery, this.batteryStatus)
+    }
     updateCharacteristic(this.filterMaintenance, Characteristic.FilterChangeIndication, this.binStatus)
     if (this.dockService) {
       updateCharacteristic(this.dockService, Characteristic.ContactSensorState, this.dockedStatus)
