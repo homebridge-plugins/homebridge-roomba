@@ -30,6 +30,12 @@
           "type": "password"
         }
       },
+      "cloudFallback": {
+        "type": "boolean",
+        "title": "Use iRobot Cloud When Local Connection Is Refused",
+        "description": "Some newer robots (e.g. Roomba Combo 405/406) have no local connection at all. When enabled, and your iRobot email and password are set, the plugin controls those robots through iRobot's cloud instead. Battery level is not available this way, and cleaning specific rooms is not supported. Defaults to on.",
+        "default": true
+      },
       "disableDiscovery": {
         "type": "boolean",
         "title": "Disable Discovery",
